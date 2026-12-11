@@ -29,10 +29,10 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -128,6 +128,21 @@ public class VisualizationService {
 		return this.VARIANTS_PER_INTERVAL_THRESHOLD_FOR_PRECHECK;
 	}
 
+    /**
+     * @return the progress indicator to report a chart's progress to: the one registered for the process if it is still running (e.g. by the
+     * caller), otherwise a new one. A client's chart requests all share the same process ID (its token), so the indicator of its previous
+     * request may still be registered for a few seconds once completed or aborted: reusing it would make this request look complete, or
+     * have it cancelled straight away.
+     */
+    private static ProgressIndicator getChartProgress(String processId, String stepLabel) {
+        ProgressIndicator progress = ProgressIndicator.get(processId);
+        if (progress == null || progress.isComplete() || progress.isAborted() || progress.getError() != null) {
+            progress = new ProgressIndicator(processId, new String[] { stepLabel });
+            ProgressIndicator.registerProgressIndicator(progress);
+        }
+        return progress;
+    }
+
     protected boolean findDefaultRangeMinMax(MgdbChartRequest mdr, String tmpCollName /* if null, main variant coll is used*/) throws Exception
     {
         if (mdr.getDisplayedRangeMin() != null && mdr.getDisplayedRangeMax() != null) {
@@ -151,12 +166,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(processId))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(processId, new String[] { "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "variant density on sequence " + gdr.getDisplayedSequence() });
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(processId, "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "variant density on sequence " + gdr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         VariantQueryWrapper varQueryWrapper = VariantQueryBuilder.buildVariantDataQuery(gdr, true);
@@ -214,6 +224,10 @@ public class VisualizationService {
         try {
             submitter.awaitCompletion();    // wait for all threads before moving to next phase
         }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
+        }
         finally {
             MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
         }
@@ -226,6 +240,131 @@ public class VisualizationService {
         progress.markAsComplete();
 
         return new TreeMap<Long, Long>(result);
+    }
+
+    /** @return whether the 2 given (upper-case) nucleotides form a transition (purine to purine, or pyrimidine to pyrimidine), or null if either is not one of A, C, G, T or both are the same */
+    public static Boolean isTransition(String allele1, String allele2) {
+        if (allele1 == null || allele2 == null || allele1.length() != 1 || allele2.length() != 1 || allele1.equals(allele2) || !"ACGT".contains(allele1) || !"ACGT".contains(allele2))
+            return null;
+        boolean fPurine1 = "AG".contains(allele1), fPurine2 = "AG".contains(allele2);
+        return fPurine1 == fPurine2;
+    }
+
+    /**
+     * Computes the transition / transversion ratio of bi-allelic SNPs along the displayed sequence. It only relies on known alleles, and
+     * is thus independent from individuals and genotypes. Since transitions remain transitions on the opposite strand, it is also valid
+     * for SNPs whose alleles are given on a strand that may differ from the reference's one (e.g. Illumina TOP strand).
+     *
+     * @return a list of 3 maps keyed by interval start: the Ts/Tv ratio (NaN where it is undefined, i.e. where there is no transversion),
+     * the number of SNPs it was computed from (bi-allelic SNPs whose 2 alleles are among A, C, G, T), and the number of transversions among them
+     */
+    public List<Map<Long, Double>> selectionTsTv(MgdbChartRequest gdr, String processId) throws Exception {
+        long before = System.currentTimeMillis();
+
+        if (gdr.getDisplayedVariantType() != null && !"SNP".equals(gdr.getDisplayedVariantType()))
+            throw new IllegalArgumentException("Ts/Tv ratio only applies to SNPs");
+        gdr.setDisplayedVariantType("SNP");
+
+        String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
+        final ProgressIndicator progress = getChartProgress(processId, "Calculating Ts/Tv ratio on sequence " + gdr.getDisplayedSequence());
+
+        final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
+        VariantQueryWrapper varQueryWrapper = VariantQueryBuilder.buildVariantDataQuery(gdr, true);
+        Collection<BasicDBList> variantDataQueries = varQueryWrapper.getVariantDataQueries();
+        final BasicDBList variantQueryDBList = variantDataQueries.size() == 1 ? variantDataQueries.iterator().next() : new BasicDBList();
+
+        MongoCollection<Document> tmpVarColl = MongoTemplateManager.getTemporaryVariantCollection(info[0], AbstractTokenManager.readToken(gdr.getRequest()), false, false, false);
+        long nTempVarCount = mongoTemplate.count(new Query(), tmpVarColl.getNamespace().getCollectionName());
+        if (VariantQueryBuilder.getGroupsForWhichToFilterOnGenotypingOrAnnotationData(gdr, false).size() > 0 && nTempVarCount == 0) {
+            progress.setError(MgdbDao.MESSAGE_TEMP_RECORDS_NOT_FOUND);
+            return null;
+        }
+
+        final ConcurrentHashMap<Long, Double> ratios = new ConcurrentHashMap<>(), snpCounts = new ConcurrentHashMap<>(), transversionCounts = new ConcurrentHashMap<>();
+
+        if (gdr.getDisplayedRangeMin() == null || gdr.getDisplayedRangeMax() == null)
+            if (!findDefaultRangeMinMax(gdr, nTempVarCount == 0 ? null : tmpVarColl.getNamespace().getCollectionName())) {
+                progress.setError("selectionTsTv: Unable to find default position range, either there are no SNPs in the current selection for this sequence, or results are not in sync with interface filters (in which case, try re-applying filters).");
+                return new ArrayList<>();
+            }
+
+        final MongoCollection<Document> collection = nTempVarCount == 0 ? mongoTemplate.getCollection(mongoTemplate.getCollectionName(VariantData.class)) : tmpVarColl;
+        // only bi-allelic SNPs (whose 2 alleles may be given in lower case), grouped by allele pair: classifying the (at most 16) pairs is left to Java code
+        final BasicDBObject biallelicCriteria = new BasicDBObject(VariantData.FIELDNAME_KNOWN_ALLELES + ".1", new BasicDBObject("$exists", true)).append(VariantData.FIELDNAME_KNOWN_ALLELES + ".2", new BasicDBObject("$exists", false));
+        final BasicDBObject groupStage = new BasicDBObject("$group", new BasicDBObject("_id", new BasicDBObject("a", new BasicDBObject("$toUpper", new BasicDBObject("$arrayElemAt", Arrays.asList("$" + VariantData.FIELDNAME_KNOWN_ALLELES, 0))))
+        		.append("b", new BasicDBObject("$toUpper", new BasicDBObject("$arrayElemAt", Arrays.asList("$" + VariantData.FIELDNAME_KNOWN_ALLELES, 1))))).append("n", new BasicDBObject("$sum", 1)));
+        final AtomicInteger nTotalTreatedVariantCount = new AtomicInteger(0);
+
+        ExecutorService executor = MongoTemplateManager.getExecutor(info[0]);
+        final AdaptiveTaskSubmitter submitter = createChartSubmitter(executor, progress.getProcessId());
+        HashMap<Long, BasicDBObject> intervalQueries = getIntervalQueries(gdr.getDisplayedRangeIntervalCount(), Arrays.asList(gdr.getDisplayedSequence()), gdr.getDisplayedVariantType(), gdr.getDisplayedRangeMin(), gdr.getDisplayedRangeMax(), nTempVarCount == 0 ? variantQueryDBList : null, null);
+        for (Map.Entry<Long, BasicDBObject> intervalEntry : intervalQueries.entrySet()) {
+        	if (intervalEntry.getValue() == null) {
+        		ratios.put(intervalEntry.getKey(), Double.NaN);
+        		snpCounts.put(intervalEntry.getKey(), 0d);
+        		transversionCounts.put(intervalEntry.getKey(), 0d);
+        		continue;
+        	}
+
+            Thread t = new Thread() {
+                public void run() {
+                    if (!progress.isAborted()) {
+                        BasicDBObject intervalQuery = intervalEntry.getValue();
+                        List<BasicDBObject> pipeline = Arrays.asList(new BasicDBObject("$match", new BasicDBObject("$and", Arrays.asList(intervalQuery, biallelicCriteria))), groupStage);
+                        AggregateIterable<Document> aggregation = collection.aggregate(pipeline);
+                        Collation collation = Helper.getPositionCollationIfFilteringOnSequence(intervalQuery);
+                        if (collation != null)
+                            aggregation = aggregation.collation(collation);
+
+                        long nTransitions = 0, nTransversions = 0;
+                        for (Document alleleGroup : aggregation) {
+                            Document alleles = (Document) alleleGroup.get("_id");
+                            Boolean fTransition = isTransition(alleles.getString("a"), alleles.getString("b"));
+                            if (fTransition == null)
+                                continue;	// not a nucleotide substitution (e.g. alleles coded as A/B, or including an N)
+                            long n = ((Number) alleleGroup.get("n")).longValue();
+                            if (fTransition)
+                                nTransitions += n;
+                            else
+                                nTransversions += n;
+                        }
+                        nTotalTreatedVariantCount.addAndGet((int) (nTransitions + nTransversions));
+                        ratios.put(intervalEntry.getKey(), nTransversions == 0 ? Double.NaN : (double) nTransitions / nTransversions);
+                        snpCounts.put(intervalEntry.getKey(), (double) (nTransitions + nTransversions));
+                        transversionCounts.put(intervalEntry.getKey(), (double) nTransversions);
+                        progress.setCurrentStepProgress((short) snpCounts.size() * 100 / gdr.getDisplayedRangeIntervalCount());
+                    }
+                    else {
+                        submitter.cancelAll();
+                        LOG.debug("Cancelled query threads for process " + progress.getProcessId());
+                    }
+                    intervalEntry.setValue(null); // help GC
+                }
+            };
+
+            submitter.submit(t);
+        }
+
+        try {
+            submitter.awaitCompletion();    // wait for all threads before moving to next phase
+        }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
+        }
+        finally {
+            MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
+        }
+
+        if (progress.isAborted())
+            return null;
+
+        progress.setCurrentStepProgress(100);
+        LOG.debug("selectionTsTv treated " + nTotalTreatedVariantCount.get() + " SNPs on " + (nTempVarCount == 0 ? "main" : "temporary") + " collection for sequence " + gdr.getDisplayedSequence() + " between " + gdr.getDisplayedRangeMin() + " and " + gdr.getDisplayedRangeMax() + " bp in " + (System.currentTimeMillis() - before)/1000f + "s");
+        progress.markAsComplete();
+
+        // NaN rather than null for undefined ratios: the JSON converter omits null map values, which would leave those intervals out
+        return Arrays.asList(new TreeMap<>(ratios), new TreeMap<>(snpCounts), new TreeMap<>(transversionCounts));
     }
 
     // TODO: Refactor this?
@@ -685,12 +824,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(token))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(token, new String[] { "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "Fst estimate on sequence " + gdr.getDisplayedSequence()});
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(token, "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "Fst estimate on sequence " + gdr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         final ChartVariantSource source = openChartVariantSource(gdr, info[0], mongoTemplate, progress);
@@ -849,6 +983,10 @@ public class VisualizationService {
         try {
             submitter.awaitCompletion();    // wait for all threads before moving to next phase
         }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
+        }
         finally {
             MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
         }
@@ -868,12 +1006,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(token))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(token, new String[] { "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "Tajima's D on sequence " + gdr.getDisplayedSequence()});
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(token, "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "Tajima's D on sequence " + gdr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         final ChartVariantSource source = openChartVariantSource(gdr, info[0], mongoTemplate, progress);
@@ -925,6 +1058,10 @@ public class VisualizationService {
         try {
             submitter.awaitCompletion();    // wait for all threads before moving to next phase
         }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
+        }
         finally {
             MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
         }
@@ -944,12 +1081,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(token))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(token, new String[] { "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "MAF on sequence " + gdr.getDisplayedSequence()});
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(token, "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "MAF on sequence " + gdr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         final ChartVariantSource source = openChartVariantSource(gdr, info[0], mongoTemplate, progress);
@@ -1006,6 +1138,10 @@ public class VisualizationService {
 
         try {
             submitter.awaitCompletion();    // wait for all threads before moving to next phase
+        }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
         }
         finally {
             MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
@@ -1168,12 +1304,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(token))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(token, new String[] { "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "missing data percentage on sequence " + gdr.getDisplayedSequence()});
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(token, "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "missing data percentage on sequence " + gdr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         final ChartVariantSource source = openChartVariantSource(gdr, info[0], mongoTemplate, progress);
@@ -1223,6 +1354,10 @@ public class VisualizationService {
 
         try {
             submitter.awaitCompletion();
+        }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
         }
         finally {
             MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
@@ -1279,12 +1414,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gdr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(token))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(token, new String[] { "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "heterozygosity percentage on sequence " + gdr.getDisplayedSequence()});
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(token, "Calculating " + (gdr.getDisplayedVariantType() != null ? gdr.getDisplayedVariantType() + " " : "") + "heterozygosity percentage on sequence " + gdr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         final ChartVariantSource source = openChartVariantSource(gdr, info[0], mongoTemplate, progress);
@@ -1351,6 +1481,10 @@ public class VisualizationService {
         try {
             submitter.awaitCompletion();
         }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
+        }
         finally {
             MongoTemplateManager.releaseExecutor(executor, progress.getProcessId());
         }
@@ -1370,12 +1504,7 @@ public class VisualizationService {
         long before = System.currentTimeMillis();
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(gvfpr.getVariantSetId());
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(token))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(token, new String[] { "Calculating plot data for " + gvfpr.getVcfField() +  " field regarding " + (gvfpr.getDisplayedVariantType() != null ? gvfpr.getDisplayedVariantType() + " " : "") + "variants on sequence " + gvfpr.getDisplayedSequence() });
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(token, "Calculating plot data for " + gvfpr.getVcfField() +  " field regarding " + (gvfpr.getDisplayedVariantType() != null ? gvfpr.getDisplayedVariantType() + " " : "") + "variants on sequence " + gvfpr.getDisplayedSequence());
 
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(info[0]);
         final ChartVariantSource source = openChartVariantSource(gvfpr, info[0], mongoTemplate, progress);
@@ -1435,6 +1564,10 @@ public class VisualizationService {
         try {
             submitter.awaitCompletion();    // wait for all threads before moving to next phase
         }
+        catch (CancellationException e) {	// tasks cancelled because the process was aborted (returned below), unless something else cancelled them
+            if (!progress.isAborted())
+                throw e;
+        }
         finally {
             MongoTemplateManager.releaseExecutor(executor, taskGroup);
         }
@@ -1454,12 +1587,7 @@ public class VisualizationService {
 
         String info[] = Helper.extractModuleAndProjectIDsFromVariantSetIds(mdr.getVariantSetId());
         String processId = "igvViz_" + token;
-        final ProgressIndicator progress = Optional.ofNullable(ProgressIndicator.get(processId))
-		    .orElseGet(() -> {
-		    	ProgressIndicator pi = new ProgressIndicator(processId, new String[] { "Preparing data for IGV visualization" });
-		        ProgressIndicator.registerProgressIndicator(pi);
-		    	return pi;
-		    });
+        final ProgressIndicator progress = getChartProgress(processId, "Preparing data for IGV visualization");
 
         Collection<Integer> projIDs = Arrays.stream(info[1].split(",")).map(pi -> Integer.parseInt(pi)).toList();       
         List<List<String>> allCallsetIDs = mdr.getAllCallSetIds();
